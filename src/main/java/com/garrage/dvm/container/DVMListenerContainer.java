@@ -6,6 +6,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
 
 import java.lang.reflect.Method;
 import java.sql.Timestamp;
@@ -15,27 +16,28 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 
 /**
  * Single-threaded polling container for one {@code @DVMListener} endpoint.
  *
- * <p>Lifecycle:
- * <ol>
- *   <li>On start: load last committed offset from {@link OffsetStore}.</li>
- *   <li>Poll loop: fetch rows WHERE LS_TIMESTAMP &gt; offset ORDER BY LS_TIMESTAMP ASC.</li>
- *   <li>Invoke listener method per record; commit offset after each successful call.</li>
- *   <li>If no rows found, sleep {@code pollIntervalMs} before next poll.</li>
- *   <li>On stop: drain in-flight records then shut down the executor.</li>
- * </ol>
+ * <h3>Invocation modes</h3>
+ * <ul>
+ *   <li><b>Typed / auto-commit</b>: {@code void onX(List<T> records)} —
+ *       batch delivered, offset committed automatically after the method returns.</li>
+ *   <li><b>Typed / manual-commit</b>: {@code void onX(List<T> records, DVMAcknowledger ack)} —
+ *       batch delivered; offset committed only when the listener calls {@code ack.acknowledge()}.
+ *       If never called the batch is redelivered on the next poll.</li>
+ *   <li><b>Classic</b>: {@code void onX(DVMRecord)}, {@code void onX(Map<String,Object>)},
+ *       or {@code void onX()} — one record at a time, auto-commit after each.</li>
+ * </ul>
  *
- * <p>Ordering guarantee relies on single-threaded execution — never change the
- * executor pool size.
+ * <p>Ordering guarantee relies on single-threaded execution — the executor pool
+ * size must never exceed 1.
  */
 public class DVMListenerContainer implements SmartLifecycle {
 
     private static final Logger log = LoggerFactory.getLogger(DVMListenerContainer.class);
-
-    // Epoch start — used when no offset has been committed yet
     private static final Timestamp EPOCH = new Timestamp(0L);
 
     private final String id;
@@ -48,13 +50,37 @@ public class DVMListenerContainer implements SmartLifecycle {
     private final Object bean;
     private final Method method;
 
+    // Typed-mode components (null in classic mode)
+    private final RowMapper<?> rowMapper;
+    private final Function<Object, Timestamp> offsetExtractor;
+    private final String offsetColumn;
+    private final boolean manualCommit;
+
     private final AtomicBoolean running = new AtomicBoolean(false);
     private ScheduledExecutorService executor;
     private volatile Timestamp currentOffset;
 
+    // -------------------------------------------------------------------------
+    // Constructors
+    // -------------------------------------------------------------------------
+
+    /** Classic mode — DVMRecord / Map / no-arg; offset column = LS_TIMESTAMP; auto-commit. */
     public DVMListenerContainer(String id, String table, int batchSize, long pollIntervalMs,
                                 JdbcTemplate jdbc, OffsetStore offsetStore, String offsetKey,
                                 Object bean, Method method) {
+        this(id, table, batchSize, pollIntervalMs, jdbc, offsetStore, offsetKey,
+             bean, method, null, null, "LS_TIMESTAMP", false);
+    }
+
+    /** Typed mode. */
+    @SuppressWarnings("unchecked")
+    public <T> DVMListenerContainer(String id, String table, int batchSize, long pollIntervalMs,
+                                    JdbcTemplate jdbc, OffsetStore offsetStore, String offsetKey,
+                                    Object bean, Method method,
+                                    RowMapper<T> rowMapper,
+                                    Function<T, Timestamp> offsetExtractor,
+                                    String offsetColumn,
+                                    boolean manualCommit) {
         this.id = id;
         this.table = table;
         this.batchSize = batchSize;
@@ -65,6 +91,10 @@ public class DVMListenerContainer implements SmartLifecycle {
         this.bean = bean;
         this.method = method;
         this.method.setAccessible(true);
+        this.rowMapper = rowMapper;
+        this.offsetExtractor = (Function<Object, Timestamp>) offsetExtractor;
+        this.offsetColumn = offsetColumn;
+        this.manualCommit = manualCommit;
     }
 
     // -------------------------------------------------------------------------
@@ -73,12 +103,11 @@ public class DVMListenerContainer implements SmartLifecycle {
 
     @Override
     public void start() {
-        if (!running.compareAndSet(false, true)) {
-            return;
-        }
+        if (!running.compareAndSet(false, true)) return;
         Timestamp saved = offsetStore.load(offsetKey);
         currentOffset = (saved != null) ? saved : EPOCH;
-        log.info("DVMListener [{}]: starting — table={}, offset={}", id, table, currentOffset);
+        log.info("DVMListener [{}]: starting — table={}, offsetColumn={}, commitMode={}, offset={}",
+                 id, table, offsetColumn, manualCommit ? "MANUAL" : "AUTO", currentOffset);
 
         executor = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "dvm-listener-" + id);
@@ -90,9 +119,7 @@ public class DVMListenerContainer implements SmartLifecycle {
 
     @Override
     public void stop() {
-        if (!running.compareAndSet(true, false)) {
-            return;
-        }
+        if (!running.compareAndSet(true, false)) return;
         log.info("DVMListener [{}]: stopping", id);
         executor.shutdown();
         try {
@@ -117,20 +144,10 @@ public class DVMListenerContainer implements SmartLifecycle {
     private void pollLoop() {
         while (running.get()) {
             try {
-                List<DVMRecord> records = fetchNextBatch();
-                if (records.isEmpty()) {
-                    sleep(pollIntervalMs);
+                if (rowMapper != null) {
+                    pollTyped();
                 } else {
-                    for (DVMRecord record : records) {
-                        if (!running.get()) break;
-                        invokeListener(record);
-                        currentOffset = record.getLsTimestamp();
-                        offsetStore.save(offsetKey, currentOffset);
-                    }
-                    // If we got a full batch there may be more — poll again immediately
-                    if (records.size() < batchSize) {
-                        sleep(pollIntervalMs);
-                    }
+                    pollClassic();
                 }
             } catch (Exception e) {
                 log.error("DVMListener [{}]: error during poll, will retry in {}ms", id, pollIntervalMs, e);
@@ -139,29 +156,75 @@ public class DVMListenerContainer implements SmartLifecycle {
         }
     }
 
-    private List<DVMRecord> fetchNextBatch() {
-        String sql = buildQuery();
-        return jdbc.query(sql, ps -> ps.setTimestamp(1, currentOffset), (rs, rowNum) -> {
-            Timestamp ts = rs.getTimestamp("LS_TIMESTAMP");
-            int colCount = rs.getMetaData().getColumnCount();
-            Map<String, Object> cols = new java.util.LinkedHashMap<>(colCount);
-            for (int i = 1; i <= colCount; i++) {
-                cols.put(rs.getMetaData().getColumnName(i).toUpperCase(), rs.getObject(i));
+    // -- Typed mode -----------------------------------------------------------
+
+    @SuppressWarnings("unchecked")
+    private void pollTyped() throws Exception {
+        List<Object> batch = (List<Object>) jdbc.query(
+                buildQuery(), ps -> ps.setTimestamp(1, currentOffset), rowMapper);
+
+        if (batch.isEmpty()) {
+            sleep(pollIntervalMs);
+            return;
+        }
+
+        Timestamp batchEndOffset = offsetExtractor.apply(batch.get(batch.size() - 1));
+
+        if (manualCommit) {
+            // Build an idempotent acknowledger that commits batchEndOffset exactly once.
+            AtomicBoolean acknowledged = new AtomicBoolean(false);
+            DVMAcknowledger ack = () -> {
+                if (acknowledged.compareAndSet(false, true) && batchEndOffset != null) {
+                    currentOffset = batchEndOffset;
+                    offsetStore.save(offsetKey, currentOffset);
+                    log.debug("DVMListener [{}]: manual ack — offset committed to {}", id, currentOffset);
+                }
+            };
+            method.invoke(bean, batch, ack);
+        } else {
+            method.invoke(bean, batch);
+            if (batchEndOffset != null) {
+                currentOffset = batchEndOffset;
+                offsetStore.save(offsetKey, currentOffset);
             }
-            return new DVMRecord(ts, cols);
-        });
+        }
+
+        if (batch.size() < batchSize) {
+            sleep(pollIntervalMs);
+        }
     }
 
-    private String buildQuery() {
-        // FETCH FIRST … ROWS ONLY is ANSI SQL:2008 — supported by DB2, Oracle 12c+,
-        // PostgreSQL, H2, MSSQL 2012+. Adjust dialect here if needed.
-        return "SELECT * FROM " + table
-                + " WHERE LS_TIMESTAMP > ?"
-                + " ORDER BY LS_TIMESTAMP ASC"
-                + " FETCH FIRST " + batchSize + " ROWS ONLY";
+    // -- Classic mode (one record at a time, auto-commit) ---------------------
+
+    private void pollClassic() throws Exception {
+        List<DVMRecord> records = jdbc.query(buildQuery(),
+                ps -> ps.setTimestamp(1, currentOffset),
+                (rs, rowNum) -> {
+                    Timestamp ts = rs.getTimestamp(offsetColumn);
+                    int colCount = rs.getMetaData().getColumnCount();
+                    Map<String, Object> cols = new java.util.LinkedHashMap<>(colCount);
+                    for (int i = 1; i <= colCount; i++) {
+                        cols.put(rs.getMetaData().getColumnName(i).toUpperCase(), rs.getObject(i));
+                    }
+                    return new DVMRecord(ts, cols);
+                });
+
+        if (records.isEmpty()) {
+            sleep(pollIntervalMs);
+            return;
+        }
+        for (DVMRecord record : records) {
+            if (!running.get()) break;
+            invokeClassic(record);
+            currentOffset = record.getLsTimestamp();
+            offsetStore.save(offsetKey, currentOffset);
+        }
+        if (records.size() < batchSize) {
+            sleep(pollIntervalMs);
+        }
     }
 
-    private void invokeListener(DVMRecord record) throws Exception {
+    private void invokeClassic(DVMRecord record) throws Exception {
         Class<?>[] paramTypes = method.getParameterTypes();
         if (paramTypes.length == 1 && paramTypes[0].isAssignableFrom(DVMRecord.class)) {
             method.invoke(bean, record);
@@ -171,9 +234,17 @@ public class DVMListenerContainer implements SmartLifecycle {
             method.invoke(bean);
         } else {
             throw new IllegalStateException(
-                    "DVMListener [" + id + "]: method " + method.getName()
-                    + " must accept DVMRecord, Map<String,Object>, or no arguments");
+                    "DVMListener [" + id + "]: unsupported method signature on " + method.getName());
         }
+    }
+
+    // -------------------------------------------------------------------------
+
+    private String buildQuery() {
+        return "SELECT * FROM " + table
+                + " WHERE " + offsetColumn + " > ?"
+                + " ORDER BY " + offsetColumn + " ASC"
+                + " FETCH FIRST " + batchSize + " ROWS ONLY";
     }
 
     private void sleep(long ms) {
@@ -183,10 +254,6 @@ public class DVMListenerContainer implements SmartLifecycle {
             Thread.currentThread().interrupt();
         }
     }
-
-    // -------------------------------------------------------------------------
-    // Accessors (for tests / actuator)
-    // -------------------------------------------------------------------------
 
     public String getId() { return id; }
     public Timestamp getCurrentOffset() { return currentOffset; }
