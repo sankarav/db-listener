@@ -110,9 +110,9 @@ public class DVMListenerContainer implements SmartLifecycle {
                  id, table, offsetColumn, manualCommit ? "MANUAL" : "AUTO", currentOffset);
 
         executor = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "dvm-listener-" + id);
-            t.setDaemon(true);
-            return t;
+            // Non-daemon so the JVM stays alive while the listener is running,
+            // exactly as Kafka consumer threads do. stop() shuts this down on Ctrl+C.
+            return new Thread(r, "dvm-listener-" + id);
         });
         executor.execute(this::pollLoop);
     }
